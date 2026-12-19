@@ -4,10 +4,11 @@
 tput reset 2>/dev/null || clear
 
 # Unset Every Variables That We Are Gonna Use Later
-# NOTE: DUMPRX_OUTPUT_NAME is deliberately NOT unset - it is inherited from a
-# parent run and carries the final output folder name down to child runs.
+# NOTE: DUMPRX_OUTPUT_NAME and DUMPRX_CHILD are deliberately NOT unset - they
+# are inherited from a parent run to carry the output folder name and prevent
+# child runs from deleting the parent's input file prematurely.
 unset PROJECT_DIR INPUTDIR UTILSDIR OUTDIR TMPDIR FILEPATH FILE EXTENSION UNZIP_DIR ArcPath \
-	OUTPUT_STEM IKCONFIG_SCRIPT GITHUB_TOKEN GIT_ORG TG_TOKEN CHAT_ID
+	OUTPUT_STEM IKCONFIG_SCRIPT GITHUB_TOKEN GIT_ORG TG_TOKEN CHAT_ID STAGE_DIR INPUT_TO_CLEANUP
 
 # Resize Terminal Window To Atleast 30x90 For Better View
 printf "\033[8;30;90t" || true
@@ -78,6 +79,30 @@ TMPDIR="${OUTDIR}"/tmp				# Temporary Working Directory
 
 rm -rf "${TMPDIR}" 2>/dev/null
 mkdir -p "${OUTDIR}" "${TMPDIR}" 2>/dev/null
+
+# Clean up any temporary staging directory on exit/interrupt without touching
+# the user's input file; input files in INPUTDIR are only removed once
+# extraction finishes successfully.
+function cleanup_stage() {
+	[[ -n "${STAGE_DIR:-}" && -d "${STAGE_DIR}" ]] && rm -rf -- "${STAGE_DIR}"
+}
+trap cleanup_stage EXIT INT TERM
+
+function cleanup_input() {
+	if [[ -z "${DUMPRX_CHILD:-}" && -n "${INPUT_TO_CLEANUP:-}" && "${INPUT_TO_CLEANUP}" == "${INPUTDIR}"/* ]]; then
+		rm -rf -- "${INPUT_TO_CLEANUP}"
+	fi
+}
+
+function reload_child() {
+	local target="${1}"
+	rm -rf "${TMPDIR:?}"/*
+	cd "${PROJECT_DIR}"/ || exit 1
+	DUMPRX_CHILD=1 bash "${0}" "${target}" || exit 1
+	cleanup_stage
+	cleanup_input
+	exit 0
+}
 
 EXTERNAL_TOOLS=(
 	bkerler/oppo_ozip_decrypt
@@ -181,6 +206,7 @@ elif echo "${1}" | grep -q "${PROJECT_DIR}/input/" && [[ $(find "${INPUTDIR}" -m
 	if echo "${EXTENSION}" | grep -q "zip\|rar\|7z\|tar$"; then
 		UNZIP_DIR=${FILE%.*}			# Strip The File Extention With %.*
 	fi
+	[[ -z "${DUMPRX_CHILD:-}" && -f "${FILEPATH}" && "${FILEPATH}" == "${INPUTDIR}"/* ]] && INPUT_TO_CLEANUP="${FILEPATH}"
 else
 	# Attempt To Download File/Folder From Internet
 	if echo "${1}" | grep -q -e '^\(https\?\|ftp\)://.*$' >/dev/null; then
@@ -224,14 +250,12 @@ else
 	if echo "${EXTENSION}" | grep -q "zip\|rar\|7z\|tar$"; then
 		UNZIP_DIR=${FILE%.*}			# Strip The File Extention With %.*
 	fi
+	[[ -z "${DUMPRX_CHILD:-}" && -f "${FILEPATH}" && "${FILEPATH}" == "${INPUTDIR}"/* ]] && INPUT_TO_CLEANUP="${FILEPATH}"
 	if [[ -d "${FILEPATH}" || "${EXTENSION}" == "" ]]; then
 		printf "Directory Detected.\n"
 		if find "${FILEPATH}" -maxdepth 1 -type f | grep -v "compatibility.zip" | grep -q ".*.tar$\|.*.zip\|.*.rar\|.*.7z"; then
 			printf "Supplied Folder Has Compressed Archive That Needs To Re-Load\n"
-			# Set From Download Directory
-			ArcPath=$(find "${INPUTDIR}"/ -maxdepth 1 -type f \( -name "*.tar" -o -name "*.zip" -o -name "*.rar" -o -name "*.7z" \) -print | grep -v "compatibility.zip")
-			# If Empty, Set From Original Local Folder
-			[[ -z "${ArcPath}" ]] && ArcPath=$(find "${FILEPATH}"/ -maxdepth 1 -type f \( -name "*.tar" -o -name "*.zip" -o -name "*.rar" -o -name "*.7z" \) -print | grep -v "compatibility.zip")
+			ArcPath=$(find "${FILEPATH}"/ -maxdepth 1 -type f \( -name "*.tar" -o -name "*.zip" -o -name "*.rar" -o -name "*.7z" \) -print | grep -v "compatibility.zip")
 			if ! echo "${ArcPath}" | grep -q " "; then
 				# Assuming There're Only One Archive To Re-Load And Process
 				cd "${PROJECT_DIR}"/ || exit
@@ -359,65 +383,60 @@ cd "${TMPDIR}"/ || exit
 # Oppo .ozip Check
 if [[ $(head -c12 "${FILEPATH}" 2>/dev/null | tr -d '\0') == "OPPOENCRYPT!" ]] || [[ "${EXTENSION}" == "ozip" ]]; then
 	printf "Oppo/Realme ozip Detected.\n"
-	# Either Move Downloaded/Re-Loaded File Or Copy Local File
-	mv -f "${INPUTDIR}"/"${FILE}" "${TMPDIR}"/"${FILE}" 2>/dev/null || cp -a "${FILEPATH}" "${TMPDIR}"/"${FILE}"
+	cp -a "${FILEPATH}" "${TMPDIR}"/"${FILE}"
 	printf "Decrypting ozip And Making A Zip...\n"
-	uv run --with-requirements "${UTILSDIR}/oppo_decrypt/requirements.txt" "${OZIPDECRYPT}" "${TMPDIR}"/"${FILE}"
-	mkdir -p "${INPUTDIR}" 2>/dev/null && rm -rf -- "${INPUTDIR:?}"/* 2>/dev/null
+	uv run --with-requirements "${UTILSDIR}/oppo_decrypt/requirements.txt" "${OZIPDECRYPT}" "${TMPDIR}"/"${FILE}" || exit 1
+	STAGE_DIR=$(mktemp -d "${PROJECT_DIR}/.stage.XXXXXX")
 	if [[ -f "${FILE%.*}".zip ]]; then
-		mv "${FILE%.*}".zip "${INPUTDIR}"/
+		mv "${FILE%.*}".zip "${STAGE_DIR}"/
+		printf "Re-Loading The Decrypted Content.\n"
+		reload_child "${STAGE_DIR}/${FILE%.*}.zip"
 	elif [[ -d "${TMPDIR}"/out ]]; then
-		mv "${TMPDIR}"/out/* "${INPUTDIR}"/
+		mv "${TMPDIR}"/out/* "${STAGE_DIR}"/
+		printf "Re-Loading The Decrypted Content.\n"
+		reload_child "${STAGE_DIR}"
+	else
+		printf "ozip decryption failed.\n"
+		exit 1
 	fi
-	rm -rf "${TMPDIR:?}"/*
-	printf "Re-Loading The Decrypted Content.\n"
-	cd "${PROJECT_DIR}"/ || exit
-	( bash "${0}" "${PROJECT_DIR}/input/" 2>/dev/null || bash "${0}" "${INPUTDIR}"/"${FILE%.*}".zip ) || exit 1
-	exit
 fi
 # Oneplus .ops Check
 if ${BIN_7ZZ} l -ba "${FILEPATH}" | grep -q ".*\.ops" 2>/dev/null; then
 	printf "Oppo/Oneplus ops Firmware Detected Extracting...\n"
 	foundops=$(${BIN_7ZZ} l -ba "${FILEPATH}" | gawk '{print $NF}' | grep ".*.ops")
 	${BIN_7ZZ} e -y -- "${FILEPATH}" "${foundops}" */"${foundops}" 2>/dev/null >> "${TMPDIR}"/zip.log
-	mkdir -p "${INPUTDIR}" 2>/dev/null && rm -rf -- "${INPUTDIR:?}"/* 2>/dev/null
-	mv "$(echo "${foundops}" | gawk -F['/'] '{print $NF}')" "${INPUTDIR}"/
+	STAGE_DIR=$(mktemp -d "${PROJECT_DIR}/.stage.XXXXXX")
+	ops_base=$(basename "${foundops}")
+	mv "${ops_base}" "${STAGE_DIR}"/
 	sleep 1s
 	printf "Reloading the extracted OPS\n"
-	cd "${PROJECT_DIR}"/ || exit
-	( bash "${0}" "${PROJECT_DIR}/input/${foundops}" 2>/dev/null) || exit 1
-	exit
+	reload_child "${STAGE_DIR}/${ops_base}"
 fi
 if [[ "${EXTENSION}" == "ops" ]]; then
 	printf "Oppo/Oneplus ops Detected.\n"
-	# Either Move Downloaded/Re-Loaded File Or Copy Local File
-	mv -f "${INPUTDIR}"/"${FILE}" "${TMPDIR}"/"${FILE}" 2>/dev/null || cp -a "${FILEPATH}" "${TMPDIR}"/"${FILE}"
+	cp -a "${FILEPATH}" "${TMPDIR}"/"${FILE}"
 	printf "Decrypting ops & extracing...\n"
-	uv run --with-requirements "${UTILSDIR}/oppo_decrypt/requirements.txt" "${OPSDECRYPT}" decrypt "${TMPDIR}"/"${FILE}"
-	mkdir -p "${INPUTDIR}" 2>/dev/null && rm -rf -- "${INPUTDIR:?}"/* 2>/dev/null
-	mv "${TMPDIR}"/extract/* "${INPUTDIR}"/
-	rm -rf "${TMPDIR:?}"/*
+	uv run --with-requirements "${UTILSDIR}/oppo_decrypt/requirements.txt" "${OPSDECRYPT}" decrypt "${TMPDIR}"/"${FILE}" || exit 1
+	STAGE_DIR=$(mktemp -d "${PROJECT_DIR}/.stage.XXXXXX")
+	mv "${TMPDIR}"/extract/* "${STAGE_DIR}"/
 	printf "Re-Loading The Decrypted Content.\n"
-	cd "${PROJECT_DIR}"/ || exit
-	( bash "${0}" "${PROJECT_DIR}/input/" 2>/dev/null || bash "${0}" "${INPUTDIR}"/"${FILE%.*}".zip ) || exit 1
-	exit
+	reload_child "${STAGE_DIR}"
 fi
 # Oppo .ofp Check
 if ${BIN_7ZZ} l -ba "${FILEPATH}" | gawk '{print $NF}' | grep -q ".*.ofp" 2>/dev/null; then
 	printf "Oppo ofp Detected.\n"
 	foundofp=$(${BIN_7ZZ} l -ba "${FILEPATH}" | gawk '{print $NF}' | grep ".*\.ofp")
 	${BIN_7ZZ} e -y -- "${FILEPATH}" "${foundofp}" */"${foundofp}" 2>/dev/null >> "${TMPDIR}"/zip.log
-	mkdir -p "${INPUTDIR}" 2>/dev/null && rm -rf -- "${INPUTDIR:?}"/* 2>/dev/null
-	mv "$(echo "${foundofp}" | gawk -F['/'] '{print $NF}')" "${INPUTDIR}"/
+	STAGE_DIR=$(mktemp -d "${PROJECT_DIR}/.stage.XXXXXX")
+	ofp_base=$(basename "${foundofp}")
+	mv "${ofp_base}" "${STAGE_DIR}"/
 	sleep 1s
 	printf "Reloading the extracted OFP\n"
-	cd "${PROJECT_DIR}"/ || exit
-	( bash "${0}" "${PROJECT_DIR}/input/${foundofp}" 2>/dev/null) || exit 1
-	exit
+	reload_child "${STAGE_DIR}/${ofp_base}"
 fi
 if [[ "${EXTENSION}" == "ofp" ]]; then
     printf "Oppo OFP Detected.\n"
-    mv -f "${INPUTDIR}/${FILE}" "${TMPDIR}/${FILE}" 2>/dev/null || cp -a "${FILEPATH}" "${TMPDIR}/${FILE}"
+    cp -a "${FILEPATH}" "${TMPDIR}/${FILE}"
     printf "Decrypting OFP...\n"
     uv run -q --with-requirements "${UTILSDIR}/oppo_decrypt/requirements.txt" \
         "${OFP_QC_DECRYPT}" "${TMPDIR}/${FILE}" "${TMPDIR}/out" >/dev/null
@@ -428,39 +447,29 @@ if [[ "${EXTENSION}" == "ofp" ]]; then
             "${OFP_MTK_DECRYPT}" "${TMPDIR}/${FILE}" "${TMPDIR}/out" >/dev/null
     fi
     if [[ ! -f "${TMPDIR}/out/boot.img" ]]; then
-        printf "OFP decryption failed.\n" "${TMPDIR}"
+        printf "OFP decryption failed.\n"
         exit 1
     fi
-    mkdir -p "${INPUTDIR}" && rm -rf -- "${INPUTDIR:?}"/*
-    mv "${TMPDIR}/out/"* "${INPUTDIR}/"
-    rm -rf "${TMPDIR:?}"/*
+    STAGE_DIR=$(mktemp -d "${PROJECT_DIR}/.stage.XXXXXX")
+    mv "${TMPDIR}/out/"* "${STAGE_DIR}/"
     printf "Re-Loading The Decrypted Contents...\n"
-    cd "${PROJECT_DIR}" || exit 1
-    bash "${0}" "${PROJECT_DIR}/input/" || exit 1
-    exit
+    reload_child "${STAGE_DIR}"
 fi
 # Xiaomi .tgz Check
 if [[ "${FILE##*.}" == "tgz" || "${FILE#*.}" == "tar.gz" ]]; then
 	printf "Xiaomi gzipped tar archive found.\n"
-	mkdir -p "${INPUTDIR}" 2>/dev/null
-	if [[ -f "${INPUTDIR}"/"${FILE}" ]]; then
-		tar xzvf "${INPUTDIR}"/"${FILE}" -C "${INPUTDIR}"/ --transform='s/.*\///'
-		rm -rf -- "${INPUTDIR:?}"/"${FILE}"
-	elif [[ -f "${FILEPATH}" ]]; then
-		tar xzvf "${FILEPATH}" -C "${INPUTDIR}"/ --transform='s/.*\///'
+	STAGE_DIR=$(mktemp -d "${PROJECT_DIR}/.stage.XXXXXX")
+	if [[ -f "${FILEPATH}" ]]; then
+		tar xzvf "${FILEPATH}" -C "${STAGE_DIR}"/ --transform='s/.*\///' || exit 1
 	fi
-	find "${INPUTDIR}"/ -type d -empty -delete     # Delete Empth Folder Leftover
-	rm -rf "${TMPDIR:?}"/*
+	find "${STAGE_DIR}"/ -type d -empty -delete     # Delete Empty Folder Leftover
 	printf "Re-Loading The Extracted Contents.\n"
-	cd "${PROJECT_DIR}"/ || exit
-	( bash "${0}" "${PROJECT_DIR}/input/" ) || exit 1
-	exit
+	reload_child "${STAGE_DIR}"
 fi
 # LG KDZ Check
 if echo "${FILEPATH}" | grep -q ".*.kdz" || [[ "${EXTENSION}" == "kdz" ]]; then
 	printf "LG KDZ Detected.\n"
-	# Either Move Downloaded/Re-Loaded File Or Copy Local File
-	mv -f "${INPUTDIR}"/"${FILE}" "${TMPDIR}"/ 2>/dev/null || cp -a "${FILEPATH}" "${TMPDIR}"/
+	cp -a "${FILEPATH}" "${TMPDIR}"/
 	uv run -q --with zstandard "${KDZ_EXTRACT}" -f "${FILE}" -x -o "./" 2>/dev/null
 	DZFILE=$(ls -- *.dz)
 	printf "Extracting All Partitions As Individual Images.\n"
@@ -474,8 +483,7 @@ fi
 # HTC RUU Check
 if echo "${FILEPATH}" | grep -i "^ruu_" | grep -q -i "exe$" || [[ "${EXTENSION}" == "exe" ]]; then
 	printf "HTC RUU Detected.\n"
-	# Either Move Downloaded/Re-Loaded File Or Copy Local File
-	mv -f "${INPUTDIR}"/"${FILE}" "${TMPDIR}"/ || cp -a "${FILEPATH}" "${TMPDIR}"/
+	cp -a "${FILEPATH}" "${TMPDIR}"/
 	printf "Extracting System And Firmware Partitions...\n"
 	"${RUUDECRYPT}" -s "${FILE}" 2>/dev/null
 	"${RUUDECRYPT}" -f "${FILE}" 2>/dev/null
@@ -757,14 +765,11 @@ elif ${BIN_7ZZ} l -ba "${FILEPATH}" | grep ".*.rar\|.*.zip\|.*.7z\|.*.tar$" 2>/d
 		for f in "${TMPDIR}"/"${UNZIP_DIR}"/*; do detox -r "${f}" 2>/dev/null; done
 	fi
 	zip_list=$(find ./"${UNZIP_DIR}" -type f -size +300M \( -name "*.rar" -o -name "*.zip" -o -name "*.7z" -o -name "*.tar" \) | cut -d'/' -f'2-' | sort)
-	mkdir -p "${INPUTDIR}" 2>/dev/null
-	rm -rf "${INPUTDIR:?}"/* 2>/dev/null
 	for file in ${zip_list}; do
-		mv "${TMPDIR}"/"${file}" "${INPUTDIR}"/
-		rm -rf "${TMPDIR:?}"/*
-		cd "${PROJECT_DIR}"/ || exit
-		( bash "${0}" "${INPUTDIR}"/"${file}" ) || exit 1
-		exit
+		STAGE_DIR=$(mktemp -d "${PROJECT_DIR}/.stage.XXXXXX")
+		file_base=$(basename "${file}")
+		mv "${TMPDIR}"/"${file}" "${STAGE_DIR}"/
+		reload_child "${STAGE_DIR}/${file_base}"
 	done
 	rm -rf "${TMPDIR:?}"/"${UNZIP_DIR}"
 elif ${BIN_7ZZ} l -ba "${FILEPATH}" | grep -q "UPDATE.APP" 2>/dev/null || [[ $(find "${TMPDIR}" -type f -name "UPDATE.APP") ]]; then
@@ -1365,6 +1370,7 @@ printf "Generating all_files.txt...\n"
 find "$OUTDIR" -type f -printf '%P\n' | sort | grep -v ".git/" > "$OUTDIR"/all_files.txt
 
 rm -rf "${TMPDIR}" 2>/dev/null
+cleanup_input
 
 commit_and_push(){
 	local DIRS=(
