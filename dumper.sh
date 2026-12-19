@@ -1,17 +1,12 @@
 #!/bin/bash
 
-# Clear Screen
-tput reset 2>/dev/null || clear
-
 # Unset Every Variables That We Are Gonna Use Later
-# NOTE: DUMPRX_OUTPUT_NAME and DUMPRX_CHILD are deliberately NOT unset - they
-# are inherited from a parent run to carry the output folder name and prevent
-# child runs from deleting the parent's input file prematurely.
+# NOTE: DUMPRX_OUTPUT_NAME, DUMPRX_CHILD, and DUMPRX_BANNER_SHOWN are
+# deliberately NOT unset - they are inherited from a parent run to carry the
+# output folder name, prevent child runs from deleting the parent's input file
+# prematurely, and avoid repeating the welcome banner on child reloads.
 unset PROJECT_DIR INPUTDIR UTILSDIR OUTDIR TMPDIR FILEPATH FILE EXTENSION UNZIP_DIR ArcPath \
 	OUTPUT_STEM IKCONFIG_SCRIPT GITHUB_TOKEN GIT_ORG TG_TOKEN CHAT_ID STAGE_DIR INPUT_TO_CLEANUP
-
-# Resize Terminal Window To Atleast 30x90 For Better View
-printf "\033[8;30;90t" || true
 
 # Banner
 function __bannerTop() {
@@ -47,8 +42,10 @@ function _usage() {
 	printf "\t *.nb0 | .*chunk* | *.pac | *super*.img | *system*.sin\e[0m\n\n"
 }
 
-# Welcome Banner
-printf "\e[32m" && __bannerTop && printf "\e[0m" && sleep 0.3s
+# Welcome Banner (print once per top-level invocation)
+if [[ -z "${DUMPRX_BANNER_SHOWN:-}" ]]; then
+	printf "\e[32m" && __bannerTop && printf "\e[0m" && sleep 0.3s
+fi
 
 # Function Input Check
 if [[ $# = 0 ]]; then
@@ -60,9 +57,10 @@ elif [[ "${1}" = "" ]]; then
 elif [[ "${1}" = " " || -n "$2" ]]; then
 	printf "\n  \e[1;31;40m ! BRUH: Enter Only Firmware File Path.\e[0m\n\n"
 	sleep .5s && _usage && sleep 1s && exit 1
-else
+elif [[ -z "${DUMPRX_BANNER_SHOWN:-}" ]]; then
 	_usage			# Output Usage By Default
 fi
+export DUMPRX_BANNER_SHOWN=1
 
 # Set Base Project Directory
 PROJECT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null && pwd )"
