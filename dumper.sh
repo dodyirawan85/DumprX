@@ -1028,11 +1028,13 @@ for p in $PARTITIONS; do
 
 	# Fall back to mount loop
 	echo "f2fs-extractor failed, trying mount loop..."
+	rm -rf "${p:?}"/*
 	if sudo mount -o loop -t auto "$p.img" "$p"; then
+		sudo rm -rf "${p}_"
 		mkdir -p "${p}_"
-		sudo cp -rf "${p}/." "${p}_/"
+		sudo cp -rf --remove-destination "${p}/." "${p}_/"
 		sudo umount "$p"
-		sudo cp -rf "${p}_/." "$p/"
+		sudo cp -rf --remove-destination "${p}_/." "$p/"
 		sudo rm -rf "${p}_"
 		sudo chown -R "$(whoami)" "$p"
 		chmod -R u+rwX "$p"
